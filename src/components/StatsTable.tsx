@@ -9,7 +9,11 @@ export interface StatsRow {
 }
 
 export const formatNumber = (v: number | null | undefined, digits = 4) =>
-  v === null || v === undefined || Number.isNaN(v) ? "—" : Number(v.toPrecision(digits)).toString();
+  v === null || v === undefined || Number.isNaN(v)
+    ? "—"
+    : !Number.isFinite(v)
+      ? (v > 0 ? "∞" : "−∞")
+      : Number(v.toPrecision(digits)).toString();
 
 const StatsTable: React.FC<{ rows: StatsRow[] }> = ({ rows }) => (
   <Card>

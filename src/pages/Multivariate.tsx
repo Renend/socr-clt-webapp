@@ -9,6 +9,7 @@ import DensityHistogram from "@/components/DensityHistogram";
 import { Slider } from "@/components/ui/slider";
 import { Label } from "@/components/ui/label";
 import ScatterCanvas from "@/components/ScatterCanvas";
+import CopulaBuilder from "@/components/CopulaBuilder";
 import {
   parentDistributions,
   vecMean,
@@ -23,7 +24,9 @@ import {
   dot,
   quadForm,
   type Vec,
+  type ParentDistribution,
 } from "@/lib/multivariate";
+import { buildCopulaPopulation, type CopulaSpec } from "@/lib/copula";
 
 const initialSampleSize = 10;
 const initialNumSamples = 1000;
@@ -34,6 +37,9 @@ const histogramBins = 30;
 const initialAngle = 45;
 // χ²₂ histogram range; P(χ²₂ > 12) ≈ 0.25%
 const chiSqMax = 12;
+const COPULA_VALUE = "copula";
+const populationOptions = [...parentDistributions, { value: COPULA_VALUE, label: "Build your own (copula)" }];
+const initialCopulaSpec: CopulaSpec = { marginals: ["exponential", "uniform"], family: "clayton", tau: 0.6 };
 
 const COLORS = {
   population: "rgba(100, 116, 139, 0.25)",
@@ -55,29 +61,50 @@ const Multivariate = () => {
   const [animationSpeed, setAnimationSpeed] = useState(initialAnimationSpeed);
   const [isRunning, setIsRunning] = useState(false);
   const [angle, setAngle] = useState(initialAngle);
+  const [copulaSpec, setCopulaSpec] = useState(initialCopulaSpec);
   // Sample data lives in refs (mutated in place); `count` triggers re-renders
   const [count, setCount] = useState(0);
   const meansRef = useRef<Vec[]>([]);
   const lastSampleRef = useRef<Vec[]>([]);
 
-  const parent = parentDistributions.find((d) => d.value === distributionValue) ?? parentDistributions[0];
+  const isCopula = distributionValue === COPULA_VALUE;
+  // Built only while selected: it may run a large pilot simulation to estimate Σ
+  const copulaPopulation = useMemo(() => (isCopula ? buildCopulaPopulation(copulaSpec) : null), [isCopula, copulaSpec]);
+  const parent: ParentDistribution =
+    copulaPopulation ?? parentDistributions.find((d) => d.value === distributionValue) ?? parentDistributions[0];
 
-  const populationCloud = useMemo(
-    () => Array.from({ length: populationCloudSize }, () => parent.sample()),
-    [parent]
-  );
+  // For copula populations, keep the percentiles too, for the copula plot
+  const { populationCloud, uniformCloud } = useMemo(() => {
+    if (copulaPopulation) {
+      const u = Array.from({ length: populationCloudSize }, copulaPopulation.sampleUniforms);
+      return { populationCloud: u.map(copulaPopulation.toPoint), uniformCloud: u };
+    }
+    return { populationCloud: Array.from({ length: populationCloudSize }, () => parent.sample()), uniformCloud: [] };
+  }, [parent, copulaPopulation]);
+
+  // The CLT needs finite variance. A coordinate without it (Cauchy) gets no normal prediction,
+  // and the joint predictions (ellipse, projection, distance) need both coordinates.
+  const finiteVar = [0, 1].map((i) => Number.isFinite(parent.cov[i][i]));
+  const hasJointTheory = finiteVar[0] && finiteVar[1];
 
   // CLT limit: sample mean ≈ N(μ, Σ/n)
   const theoryCov = useMemo(() => scaleMatrix(parent.cov, 1 / sampleSize), [parent, sampleSize]);
   const theorySd = [Math.sqrt(theoryCov[0][0]), Math.sqrt(theoryCov[1][1])];
   const r2 = chiSq2Quantile(ellipseLevel);
-  const meansEllipse = useMemo(() => ellipsePoints(parent.mean, theoryCov, r2), [parent, theoryCov, r2]);
+  const meansEllipse = useMemo(
+    () => (hasJointTheory ? ellipsePoints(parent.mean, theoryCov, r2) : []),
+    [hasJointTheory, parent, theoryCov, r2]
+  );
 
-  // Zoom the means plot so its shape stays visible as it shrinks with n
-  const meansDomain = [0, 1].map((i) => [
-    parent.mean[i] - 4 * theorySd[i],
-    parent.mean[i] + 4 * theorySd[i],
-  ]) as [number, number][];
+  // Zoom the means plot so its shape stays visible as it shrinks with n. A coordinate the CLT
+  // doesn't cover keeps the population's window: its means don't shrink.
+  const meansDomain = [0, 1].map((i) =>
+    finiteVar[i] ? [parent.mean[i] - 4 * theorySd[i], parent.mean[i] + 4 * theorySd[i]] : parent.domain[i]
+  ) as [number, number][];
+  const center = meansDomain.map(([lo, hi]) => (lo + hi) / 2);
+  const halfWidth = meansDomain.map(([lo, hi]) => (hi - lo) / 2);
+  // Copula populations mix very different scales, so let each axis use its own
+  const equalAspect = !isCopula;
 
   const reset = useCallback(() => {
     setIsRunning(false);
@@ -89,7 +116,7 @@ const Multivariate = () => {
   // Means drawn with a different population or n would mix two different sampling distributions
   useEffect(() => {
     reset();
-  }, [distributionValue, sampleSize, reset]);
+  }, [parent, sampleSize, reset]);
 
   const drawOneSample = useCallback(() => {
     const sample = Array.from({ length: sampleSize }, () => parent.sample());
@@ -159,40 +186,47 @@ const Multivariate = () => {
   // Observed vs. theoretical summary of the sample means
   const observedMean = means.length ? vecMean(means) : null;
   const observedCov = means.length > 1 ? vecCov(means) : null;
-  const fractionInside = means.length
+  const fractionInside = hasJointTheory && means.length
     ? means.filter((m) => mahalanobis2(m, parent.mean, theoryCov) <= r2).length / means.length
     : null;
   const corr = (c: number[][]) => c[0][1] / Math.sqrt(c[0][0] * c[1][1]);
 
+  // Infinite variance: the exact density of the mean (for Cauchy, the same for every n) instead of the CLT's normal
+  const marginalPdf = [0, 1].map((i) =>
+    finiteVar[i] ? (x: number) => normalPdf(x, parent.mean[i], theorySd[i]) : parent.meanPdf?.[i] ?? null
+  );
   const marginals = [0, 1].map((i) =>
     histogram(
       means.map((m) => m[i]),
       meansDomain[i][0],
       meansDomain[i][1],
       histogramBins,
-      (x) => normalPdf(x, parent.mean[i], theorySd[i])
+      marginalPdf[i]
     )
   );
 
   // Projection onto direction a = (cos θ, sin θ): by the CLT, aᵀX̄ ≈ N(aᵀμ, aᵀΣa / n)
   const theta = (angle * Math.PI) / 180;
   const direction = [Math.cos(theta), Math.sin(theta)];
-  const projMean = dot(direction, parent.mean);
-  const projSd = Math.sqrt(quadForm(direction, theoryCov));
-  const projDomain: [number, number] = [projMean - 4 * projSd, projMean + 4 * projSd];
+  const projMean = dot(direction, center);
+  const projSd = hasJointTheory ? Math.sqrt(quadForm(direction, theoryCov)) : NaN;
+  const projHalfWidth = hasJointTheory
+    ? 4 * projSd
+    : Math.abs(direction[0]) * halfWidth[0] + Math.abs(direction[1]) * halfWidth[1];
+  const projDomain: [number, number] = [projMean - projHalfWidth, projMean + projHalfWidth];
   const projection = histogram(
     means.map((m) => dot(direction, m)),
     projDomain[0],
     projDomain[1],
     histogramBins,
-    (x) => normalPdf(x, projMean, projSd)
+    hasJointTheory ? (x) => normalPdf(x, projMean, projSd) : null
   );
   // Long enough to cross the whole zoomed-in means plot
-  const reach = 10 * Math.max(...theorySd);
-  const directionLine = [-1, 1].map((s) => [parent.mean[0] + s * reach * direction[0], parent.mean[1] + s * reach * direction[1]]);
+  const reach = 3 * Math.max(...halfWidth);
+  const directionLine = [-1, 1].map((s) => [center[0] + s * reach * direction[0], center[1] + s * reach * direction[1]]);
 
   // Squared Mahalanobis distance of each mean from μ: ≈ χ² with 2 degrees of freedom
-  const distances = means.map((m) => mahalanobis2(m, parent.mean, theoryCov));
+  const distances = hasJointTheory ? means.map((m) => mahalanobis2(m, parent.mean, theoryCov)) : [];
   const chiSq = histogram(distances, 0, chiSqMax, histogramBins, chiSq2Pdf);
 
   const projObserved = means.length > 1 ? means.map((m) => dot(direction, m)) : null;
@@ -209,12 +243,16 @@ const Multivariate = () => {
     { label: `SD along the ${angle}° direction  = √(aᵀΣa / n)`, theory: projSd, observed: projObservedSd },
     {
       label: `Share inside the ${ellipseLevel * 100}% ellipse`,
-      theory: ellipseLevel,
+      theory: hasJointTheory ? ellipseLevel : NaN,
       observed: fractionInside,
     },
   ];
 
   const subscript = ["₁", "₂"];
+  const copulaNote =
+    copulaPopulation?.covEstimated
+      ? " This combination has no formula for Cov(X₁, X₂), so the prediction uses a value estimated from 200,000 simulated points."
+      : "";
 
   return (
     <AppShell
@@ -251,11 +289,16 @@ const Multivariate = () => {
             empty middle. Then pick <em>Two clusters</em> and move n from 2 up to 50. The averages start out lumpy and
             smooth into an oval.
           </p>
+          <p className="text-slate-500">
+            Or pick <em>Build your own (copula)</em> to make your own population: choose the shape of X₁, the shape of
+            X₂ and how strongly they're linked. Choose <em>Cauchy</em> for either shape to see the one case where the
+            CLT fails: the averages never settle down, however large n gets.
+          </p>
         </div>
       </details>
 
       <SimulationControls
-        distributions={parentDistributions}
+        distributions={populationOptions}
         distribution={distributionValue}
         distributionDescription={parent.description}
         onDistributionChange={setDistributionValue}
@@ -274,6 +317,10 @@ const Multivariate = () => {
         onDownload={downloadData}
       />
 
+      {isCopula && (
+        <CopulaBuilder spec={copulaSpec} onChange={setCopulaSpec} uniformCloud={uniformCloud} />
+      )}
+
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
         <ChartCard
           title="Population"
@@ -291,18 +338,24 @@ const Multivariate = () => {
             xDomain={parent.domain[0]}
             yDomain={parent.domain[1]}
             xLabel="X₁"
-            equalAspect
+            equalAspect={equalAspect}
             yLabel="X₂"
           />
         </ChartCard>
 
         <ChartCard
           title="Sample means (X̄₁, X̄₂)"
-          description="One point per sample: the average of its points. The CLT predicts 95% of these land inside the red ellipse, which is worked out from just the population's centre, spread and tilt. The axes zoom with n, so the ellipse stays the same size on screen."
+          description={
+            hasJointTheory
+              ? `One point per sample: the average of its points. The CLT predicts 95% of these land inside the red ellipse, which is worked out from just the population's centre, spread and tilt. The axes zoom with n, so the ellipse stays the same size on screen.${copulaNote}`
+              : "One point per sample: the average of its points. There's no red ellipse: a Cauchy coordinate has no mean or variance, so the CLT makes no prediction. Its averages stay just as spread out as single draws, for every n."
+          }
           legend={[
             { label: "Sample means", color: "#4f46e5", kind: "dot" },
             { label: "Latest mean", color: COLORS.latestMean, kind: "dot" },
-            { label: "CLT prediction: 95% ellipse of N(μ, Σ/n)", color: COLORS.ellipse, kind: "line" },
+            ...(hasJointTheory
+              ? [{ label: "CLT prediction: 95% ellipse of N(μ, Σ/n)", color: COLORS.ellipse, kind: "line" as const }]
+              : []),
             { label: `Projection direction (${angle}°)`, color: COLORS.direction, kind: "dashed" },
           ]}
           empty={count === 0}
@@ -319,7 +372,7 @@ const Multivariate = () => {
             xDomain={meansDomain[0]}
             yDomain={meansDomain[1]}
             xLabel="X̄₁"
-            equalAspect
+            equalAspect={equalAspect}
             yLabel="X̄₂"
           />
         </ChartCard>
@@ -330,10 +383,14 @@ const Multivariate = () => {
           <ChartCard
             key={i}
             title={`Marginal of X̄${subscript[i]}`}
-            description={`One coordinate of the sample means on its own. This is the ordinary 1D CLT: the predicted curve is N(${fmt(parent.mean[i], 3)}, ${fmt(theorySd[i], 3)}²).`}
+            description={
+              finiteVar[i]
+                ? `One coordinate of the sample means on its own. This is the ordinary 1D CLT: the predicted curve is N(${fmt(parent.mean[i], 3)}, ${fmt(theorySd[i], 3)}²).`
+                : `X${subscript[i]} is Cauchy, so the CLT doesn't apply. The average of n Cauchy draws is again Cauchy with the same spread (red curve), whatever n is: averaging doesn't help.`
+            }
             legend={[
               { label: `X̄${subscript[i]} of each sample`, color: COLORS.meanBars, kind: "bar" },
-              { label: "CLT prediction", color: COLORS.ellipse, kind: "line" },
+              { label: finiteVar[i] ? "CLT prediction" : "Exact distribution: Cauchy(0, 1)", color: COLORS.ellipse, kind: "line" },
             ]}
             empty={count === 0}
           >
@@ -341,7 +398,7 @@ const Multivariate = () => {
               data={data}
               xDomain={meansDomain[i]}
               xLabel={`X̄${subscript[i]}`}
-              curvePeak={normalPdf(0, 0, theorySd[i])}
+              curvePeak={marginalPdf[i]?.(center[i]) ?? 0}
               barColor={COLORS.meanBars}
               curveColor={COLORS.ellipse}
             />
@@ -355,13 +412,15 @@ const Multivariate = () => {
           description={
             <>
               Project each mean onto the dashed direction in the sample-means plot. The multivariate CLT says every such
-              projection is normal (the Cramér–Wold theorem); the two marginals above are just 0° and 90°. Predicted:
-              N({fmt(projMean, 3)}, {fmt(projSd, 3)}²).
+              projection is normal (the Cramér–Wold theorem); the two marginals above are just 0° and 90°.{" "}
+              {hasJointTheory
+                ? <>Predicted: N({fmt(projMean, 3)}, {fmt(projSd, 3)}²).</>
+                : "With a Cauchy coordinate there's no normal prediction."}
             </>
           }
           legend={[
             { label: "Projected sample means", color: COLORS.meanBars, kind: "bar" },
-            { label: "CLT prediction", color: COLORS.ellipse, kind: "line" },
+            ...(hasJointTheory ? [{ label: "CLT prediction", color: COLORS.ellipse, kind: "line" as const }] : []),
           ]}
           empty={count === 0}
         >
@@ -376,7 +435,7 @@ const Multivariate = () => {
             data={projection}
             xDomain={projDomain}
             xLabel={`aᵀX̄ with a = (cos ${angle}°, sin ${angle}°)`}
-            curvePeak={normalPdf(0, 0, projSd)}
+            curvePeak={hasJointTheory ? normalPdf(0, 0, projSd) : 0}
             barColor={COLORS.meanBars}
             curveColor={COLORS.ellipse}
             height={200}
@@ -392,24 +451,34 @@ const Multivariate = () => {
               and beyond, where the cloud can't be drawn.
             </>
           }
-          legend={[
-            { label: "Distances of sample means", color: COLORS.meanBars, kind: "bar" },
-            { label: "χ²₂ prediction", color: COLORS.ellipse, kind: "line" },
-            { label: "Edge of the 95% ellipse", color: "#334155", kind: "dashed" },
-          ]}
-          empty={count === 0}
+          legend={
+            hasJointTheory
+              ? [
+                  { label: "Distances of sample means", color: COLORS.meanBars, kind: "bar" },
+                  { label: "χ²₂ prediction", color: COLORS.ellipse, kind: "line" },
+                  { label: "Edge of the 95% ellipse", color: "#334155", kind: "dashed" },
+                ]
+              : undefined
+          }
+          empty={hasJointTheory && count === 0}
         >
-          <DensityHistogram
-            data={chiSq}
-            xDomain={[0, chiSqMax]}
-            xLabel="Squared distance  (X̄ − μ)ᵀ (Σ/n)⁻¹ (X̄ − μ)"
-            curvePeak={chiSq2Pdf(0)}
-            barColor={COLORS.meanBars}
-            curveColor={COLORS.ellipse}
-            height={266}
-          >
-            <ReferenceLine x={r2} stroke="#334155" strokeDasharray="5 4" />
-          </DensityHistogram>
+          {hasJointTheory ? (
+            <DensityHistogram
+              data={chiSq}
+              xDomain={[0, chiSqMax]}
+              xLabel="Squared distance  (X̄ − μ)ᵀ (Σ/n)⁻¹ (X̄ − μ)"
+              curvePeak={chiSq2Pdf(0)}
+              barColor={COLORS.meanBars}
+              curveColor={COLORS.ellipse}
+              height={266}
+            >
+              <ReferenceLine x={r2} stroke="#334155" strokeDasharray="5 4" />
+            </DensityHistogram>
+          ) : (
+            <p className="flex h-[266px] items-center justify-center px-6 text-center text-sm text-muted-foreground">
+              Not available: this distance is measured in units of Σ, and a Cauchy coordinate has infinite variance.
+            </p>
+          )}
         </ChartCard>
       </div>
 

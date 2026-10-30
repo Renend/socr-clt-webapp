@@ -9,11 +9,14 @@ export interface ParentDistribution {
   label: string;
   description: string;
   sample: () => Vec;
-  // Exact population mean and covariance, used for the theoretical CLT limit
+  // Exact population mean and covariance, used for the theoretical CLT limit.
+  // A coordinate with infinite variance has NaN mean, Infinity variance and NaN covariances.
   mean: Vec;
   cov: Matrix;
   // Plot window for the population scatter
   domain: [[number, number], [number, number]];
+  // Per coordinate: exact density of the sample mean where the CLT doesn't apply (infinite variance)
+  meanPdf?: (((x: number) => number) | undefined)[];
 }
 
 // Standard normal via Box-Muller
@@ -194,11 +197,11 @@ export function quadForm(a: Vec, cov: Matrix): number {
 export interface HistogramBin {
   x: number;
   density: number;
-  theory: number;
+  theory: number | null;
 }
 
-// Density-scaled histogram over [lo, hi], with the theoretical density `pdf` at each bin centre
-export function histogram(values: number[], lo: number, hi: number, bins: number, pdf: (x: number) => number): HistogramBin[] {
+// Density-scaled histogram over [lo, hi], with the theoretical density `pdf` (if any) at each bin centre
+export function histogram(values: number[], lo: number, hi: number, bins: number, pdf: ((x: number) => number) | null): HistogramBin[] {
   const width = (hi - lo) / bins;
   const counts = new Array(bins).fill(0);
   for (const v of values) {
@@ -210,7 +213,7 @@ export function histogram(values: number[], lo: number, hi: number, bins: number
     return {
       x,
       density: values.length ? count / (values.length * width) : 0,
-      theory: pdf(x),
+      theory: pdf ? pdf(x) : null,
     };
   });
 }
