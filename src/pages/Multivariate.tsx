@@ -1,6 +1,5 @@
-import { useState, useCallback, useRef, useEffect, useMemo } from "react";
+import { useState, useMemo } from "react";
 import { ReferenceLine } from "recharts";
-import { toast } from "sonner";
 import AppShell from "@/components/AppShell";
 import SimulationControls from "@/components/SimulationControls";
 import ChartCard from "@/components/ChartCard";
@@ -10,6 +9,7 @@ import { Slider } from "@/components/ui/slider";
 import { Label } from "@/components/ui/label";
 import ScatterCanvas from "@/components/ScatterCanvas";
 import CopulaBuilder from "@/components/CopulaBuilder";
+import { useMeansSimulation, samplesPerSecond, downloadMeansCsv } from "@/hooks/use-means-simulation";
 import {
   parentDistributions,
   vecMean,
@@ -23,7 +23,6 @@ import {
   chiSq2Pdf,
   dot,
   quadForm,
-  type Vec,
   type ParentDistribution,
 } from "@/lib/multivariate";
 import { buildCopulaPopulation, type CopulaSpec } from "@/lib/copula";
@@ -51,21 +50,13 @@ const COLORS = {
   direction: "#0f766e",
 };
 
-// Slider 1..100 → roughly 1.6 to 1300 samples per second
-const samplesPerSecond = (speed: number) => 1.5 * Math.pow(1.07, speed);
-
 const Multivariate = () => {
   const [distributionValue, setDistributionValue] = useState(parentDistributions[0].value);
   const [sampleSize, setSampleSize] = useState(initialSampleSize);
   const [numSamples, setNumSamples] = useState(initialNumSamples);
   const [animationSpeed, setAnimationSpeed] = useState(initialAnimationSpeed);
-  const [isRunning, setIsRunning] = useState(false);
   const [angle, setAngle] = useState(initialAngle);
   const [copulaSpec, setCopulaSpec] = useState(initialCopulaSpec);
-  // Sample data lives in refs (mutated in place); `count` triggers re-renders
-  const [count, setCount] = useState(0);
-  const meansRef = useRef<Vec[]>([]);
-  const lastSampleRef = useRef<Vec[]>([]);
 
   const isCopula = distributionValue === COPULA_VALUE;
   // Built only while selected: it may run a large pilot simulation to estimate Σ
@@ -106,81 +97,16 @@ const Multivariate = () => {
   // Copula populations mix very different scales, so let each axis use its own
   const equalAspect = !isCopula;
 
-  const reset = useCallback(() => {
-    setIsRunning(false);
-    meansRef.current = [];
-    lastSampleRef.current = [];
-    setCount(0);
-  }, []);
+  const { count, isRunning, means, lastSample, toggle, step, reset } = useMeansSimulation(
+    parent,
+    sampleSize,
+    numSamples,
+    animationSpeed
+  );
 
-  // Means drawn with a different population or n would mix two different sampling distributions
-  useEffect(() => {
-    reset();
-  }, [parent, sampleSize, reset]);
+  const downloadData = () =>
+    downloadMeansCsv(means, ["mean_x", "mean_y"], `clt2d_${parent.value}_n${sampleSize}.csv`);
 
-  const drawOneSample = useCallback(() => {
-    const sample = Array.from({ length: sampleSize }, () => parent.sample());
-    lastSampleRef.current = sample;
-    meansRef.current.push(vecMean(sample));
-  }, [parent, sampleSize]);
-
-  useEffect(() => {
-    if (!isRunning) return;
-    let frame: number;
-    let last = performance.now();
-    let pending = 1; // draw the first sample immediately
-    const rate = samplesPerSecond(animationSpeed);
-
-    const tick = (now: number) => {
-      pending += ((now - last) / 1000) * rate;
-      last = now;
-      const k = Math.min(Math.floor(pending), numSamples - meansRef.current.length);
-      pending -= Math.floor(pending);
-      for (let i = 0; i < k; i++) drawOneSample();
-      if (k > 0) setCount(meansRef.current.length);
-
-      if (meansRef.current.length >= numSamples) {
-        setIsRunning(false);
-        toast.success(`Completed ${numSamples} samples of size ${sampleSize}`);
-        return;
-      }
-      frame = requestAnimationFrame(tick);
-    };
-    frame = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(frame);
-  }, [isRunning, animationSpeed, numSamples, sampleSize, drawOneSample]);
-
-  const toggleSimulation = () => {
-    // Play after a finished run starts a fresh one
-    if (!isRunning && meansRef.current.length >= numSamples) {
-      meansRef.current = [];
-      setCount(0);
-    }
-    setIsRunning((prev) => !prev);
-  };
-
-  const stepOnce = () => {
-    setIsRunning(false);
-    if (meansRef.current.length >= numSamples) return;
-    drawOneSample();
-    setCount(meansRef.current.length);
-  };
-
-  const downloadData = () => {
-    const rows = meansRef.current.map((m, i) => `${i + 1},${m[0]},${m[1]}`);
-    const csv = ["sample,mean_x,mean_y", ...rows].join("\n");
-    const url = URL.createObjectURL(new Blob([csv], { type: "text/csv" }));
-    const link = document.createElement("a");
-    link.href = url;
-    link.download = `clt2d_${parent.value}_n${sampleSize}.csv`;
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
-    URL.revokeObjectURL(url);
-  };
-
-  const means = meansRef.current;
-  const lastSample = count > 0 ? lastSampleRef.current : [];
   const latestMean = means.length ? [means[means.length - 1]] : [];
 
   // Observed vs. theoretical summary of the sample means
@@ -284,16 +210,6 @@ const Multivariate = () => {
             <strong>The charts further down</strong> show that 2D isn't a new theorem. Look at only the X₁ values of the
             averages, only the X₂ values, or any diagonal slice, and you get an ordinary 1D bell curve.
           </p>
-          <p className="text-slate-500">
-            Try this: pick <em>Ring</em> and press Play. Every data point is on the ring, but the averages pile up in the
-            empty middle. Then pick <em>Two clusters</em> and move n from 2 up to 50. The averages start out lumpy and
-            smooth into an oval.
-          </p>
-          <p className="text-slate-500">
-            Or pick <em>Build your own (copula)</em> to make your own population: choose the shape of X₁, the shape of
-            X₂ and how strongly they're linked. Choose <em>Cauchy</em> for either shape to see the one case where the
-            CLT fails: the averages never settle down, however large n gets.
-          </p>
         </div>
       </details>
 
@@ -311,8 +227,8 @@ const Multivariate = () => {
         samplesPerSecond={samplesPerSecond(animationSpeed)}
         count={count}
         isRunning={isRunning}
-        onToggle={toggleSimulation}
-        onStep={stepOnce}
+        onToggle={toggle}
+        onStep={step}
         onReset={reset}
         onDownload={downloadData}
       />

@@ -5,6 +5,7 @@ import { cn } from "@/lib/utils";
 const NAV_ITEMS = [
   { to: "/", label: "1D CLT" },
   { to: "/multivariate", label: "2D Multivariate CLT" },
+  { to: "/multivariate-3d", label: "3D Multivariate CLT" },
   { to: "/manual-drawing", label: "Draw a Distribution" },
 ];
 

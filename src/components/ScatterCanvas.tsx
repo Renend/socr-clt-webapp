@@ -32,7 +32,7 @@ const MARGIN = { top: 12, right: 16, bottom: 42, left: 52 };
 const formatTick = (t: number) => Number(t.toPrecision(4)).toString();
 
 // fillText centred on x, drawing "X̄"-style bars as real lines rather than relying on the font
-function fillLabel(ctx: CanvasRenderingContext2D, text: string, x: number, y: number) {
+export function fillLabel(ctx: CanvasRenderingContext2D, text: string, x: number, y: number) {
   const segments = splitBars(text);
   const total = segments.reduce((w, s) => w + ctx.measureText(s.text).width, 0);
   ctx.save();

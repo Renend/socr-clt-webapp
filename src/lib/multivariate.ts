@@ -13,8 +13,8 @@ export interface ParentDistribution {
   // A coordinate with infinite variance has NaN mean, Infinity variance and NaN covariances.
   mean: Vec;
   cov: Matrix;
-  // Plot window for the population scatter
-  domain: [[number, number], [number, number]];
+  // Plot window for the population scatter, one range per coordinate
+  domain: [number, number][];
   // Per coordinate: exact density of the sample mean where the CLT doesn't apply (infinite variance)
   meanPdf?: (((x: number) => number) | undefined)[];
 }
@@ -151,6 +151,106 @@ export function mahalanobis2(x: Vec, mu: Vec, cov: Matrix): number {
   const det = a * c - b * b;
   const dx = x[0] - mu[0], dy = x[1] - mu[1];
   return (c * dx * dx - 2 * b * dx * dy + a * dy * dy) / det;
+}
+
+// --- Any-dimension helpers (used by the 3D page) ---
+
+// Lower-triangular L with L Lᵀ = a, for a symmetric positive-definite matrix
+export function cholesky(a: Matrix): Matrix {
+  const d = a.length;
+  const l: Matrix = Array.from({ length: d }, () => new Array(d).fill(0));
+  for (let i = 0; i < d; i++) {
+    for (let j = 0; j <= i; j++) {
+      let sum = a[i][j];
+      for (let k = 0; k < j; k++) sum -= l[i][k] * l[j][k];
+      l[i][j] = i === j ? Math.sqrt(Math.max(sum, 0)) : sum / l[j][j];
+    }
+  }
+  return l;
+}
+
+// Squared Mahalanobis distance (x − μ)ᵀ Σ⁻¹ (x − μ), given L = cholesky(Σ): solve L z = x − μ, then |z|²
+export function mahalanobisSq(x: Vec, mu: Vec, l: Matrix): number {
+  const z: number[] = [];
+  let total = 0;
+  for (let i = 0; i < x.length; i++) {
+    let v = x[i] - mu[i];
+    for (let k = 0; k < i; k++) v -= l[i][k] * z[k];
+    z.push(v / l[i][i]);
+    total += z[i] * z[i];
+  }
+  return total;
+}
+
+// log Γ(x), Lanczos approximation (g = 7)
+const LANCZOS = [
+  0.99999999999980993, 676.5203681218851, -1259.1392167224028, 771.32342877765313, -176.61502916214059,
+  12.507343278686905, -0.13857109526572012, 9.9843695780195716e-6, 1.5056327351493116e-7,
+];
+function logGamma(x: number): number {
+  if (x < 0.5) return Math.log(Math.PI / Math.sin(Math.PI * x)) - logGamma(1 - x);
+  x -= 1;
+  let a = LANCZOS[0];
+  const t = x + 7.5;
+  for (let i = 1; i < 9; i++) a += LANCZOS[i] / (x + i);
+  return 0.5 * Math.log(2 * Math.PI) + (x + 0.5) * Math.log(t) - t + Math.log(a);
+}
+
+// Density of the chi-square distribution with k degrees of freedom
+export function chiSqPdf(x: number, k: number): number {
+  if (x <= 0) return k === 2 ? 0.5 : 0;
+  return Math.exp((k / 2 - 1) * Math.log(x) - x / 2 - (k / 2) * Math.LN2 - logGamma(k / 2));
+}
+
+// Chi-square CDF: the regularized lower incomplete gamma P(k/2, x/2), by its power series
+export function chiSqCdf(x: number, k: number): number {
+  if (x <= 0) return 0;
+  const a = k / 2, y = x / 2;
+  let term = 1 / a, sum = term;
+  for (let n = 1; n < 500 && term > sum * 1e-15; n++) {
+    term *= y / (a + n);
+    sum += term;
+  }
+  return Math.min(1, sum * Math.exp(-y + a * Math.log(y) - logGamma(a)));
+}
+
+// Chi-square quantile by bisection: the squared radius of the p-level ellipsoid in k dimensions
+export function chiSqQuantile(p: number, k: number): number {
+  let lo = 0, hi = k + 20 * Math.sqrt(2 * k) + 20;
+  for (let i = 0; i < 100; i++) {
+    const mid = (lo + hi) / 2;
+    if (chiSqCdf(mid, k) < p) lo = mid;
+    else hi = mid;
+  }
+  return (lo + hi) / 2;
+}
+
+// Wireframe of the 3D ellipsoid {x : (x − μ)ᵀ Σ⁻¹ (x − μ) = r²}: the unit sphere's latitude and
+// longitude circles, mapped through x = μ + r·L·s with L = cholesky(Σ)
+export function ellipsoidWireframe(mu: Vec, cov: Matrix, r2: number, rings = 6, steps = 72): Vec[][] {
+  const l = cholesky(cov);
+  const r = Math.sqrt(r2);
+  const map = (s: Vec) => mu.map((m, i) => m + r * (l[i][0] * s[0] + l[i][1] * s[1] + l[i][2] * s[2]));
+  const circles: Vec[][] = [];
+  for (let k = 1; k < rings; k++) {
+    const lat = -Math.PI / 2 + (Math.PI * k) / rings;
+    circles.push(
+      Array.from({ length: steps + 1 }, (_, j) => {
+        const lon = (2 * Math.PI * j) / steps;
+        return map([Math.cos(lat) * Math.cos(lon), Math.cos(lat) * Math.sin(lon), Math.sin(lat)]);
+      })
+    );
+  }
+  for (let k = 0; k < rings; k++) {
+    const lon = (Math.PI * k) / rings;
+    circles.push(
+      Array.from({ length: steps + 1 }, (_, j) => {
+        const lat = (2 * Math.PI * j) / steps;
+        return map([Math.cos(lat) * Math.cos(lon), Math.cos(lat) * Math.sin(lon), Math.sin(lat)]);
+      })
+    );
+  }
+  return circles;
 }
 
 // Round axis tick positions covering [min, max]

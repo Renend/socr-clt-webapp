@@ -5,56 +5,60 @@ import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import ScatterCanvas from "@/components/ScatterCanvas";
 import { formatNumber as fmt } from "@/components/StatsTable";
-import { copulaFamilies, findCopula, marginals, type CopulaSpec } from "@/lib/copula";
+import { clampTau, copulaFamilies, findCopula, marginals, type CopulaSpec } from "@/lib/copula";
 import type { Vec } from "@/lib/multivariate";
 
 interface CopulaBuilderProps {
   spec: CopulaSpec;
   onChange: (spec: CopulaSpec) => void;
-  // Percentile pairs (U₁, U₂) drawn from the current copula
+  // Percentiles drawn from the current copula; the plot shows the first two coordinates
   uniformCloud: Vec[];
 }
 
+const SUBSCRIPTS = ["₁", "₂", "₃"];
+
 const COPULA_DOT = "rgba(13, 148, 136, 0.3)";
-const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
 
 // Pick a shape for each coordinate and a copula linking them; shows the copula on its own
 const CopulaBuilder: React.FC<CopulaBuilderProps> = ({ spec, onChange, uniformCloud }) => {
   const family = findCopula(spec.family);
+  const d = spec.marginals.length;
+  const [tauMin, tauMax] = family.tauRange(d);
   // The slider moves freely; the population (and its pilot simulation) only updates on release
   const [tauDraft, setTauDraft] = useState(spec.tau);
   useEffect(() => setTauDraft(spec.tau), [spec.tau]);
 
   const setMarginal = (i: number, value: string) => {
-    const next = [...spec.marginals] as [string, string];
+    const next = [...spec.marginals];
     next[i] = value;
     onChange({ ...spec, marginals: next });
   };
 
   const setFamily = (value: string) => {
     const f = findCopula(value);
-    onChange({ ...spec, family: value, tau: clamp(spec.tau, f.tauMin, f.tauMax) });
+    onChange({ ...spec, family: value, tau: clampTau(f, d, spec.tau) });
   };
 
   const param = family.parameter(tauDraft);
-  const fixed = family.tauMin === family.tauMax;
+  const fixed = tauMin === tauMax;
 
   return (
     <Card>
       <CardHeader className="pb-2">
         <CardTitle className="text-lg">Build a population from a copula</CardTitle>
         <p className="text-sm text-muted-foreground max-w-3xl">
-          A copula splits a 2D population into two separate choices: the shape of each coordinate on its own, and how
-          the two are linked. The square on the right shows only the link. Each dot is one data point&apos;s pair of
-          percentiles: (how high X₁ ranks, how high X₂ ranks).
+          A copula splits a {d}D population into two separate choices: the shape of each coordinate on its own, and how
+          the coordinates are linked. The square on the right shows only the link. Each dot is one data point&apos;s
+          pair of percentiles: (how high X₁ ranks, how high X₂ ranks).
+          {d > 2 && " In 3D every pair of coordinates shares the same link, so any other pair looks the same."}
         </p>
       </CardHeader>
       <CardContent className="grid grid-cols-1 lg:grid-cols-2 gap-6">
         <div className="space-y-5">
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-            {[0, 1].map((i) => (
+          <div className={`grid grid-cols-1 gap-4 ${d > 2 ? "sm:grid-cols-3" : "sm:grid-cols-2"}`}>
+            {spec.marginals.map((_, i) => (
               <div key={i}>
-                <Label htmlFor={`marginal-${i}`}>Shape of X{i === 0 ? "₁" : "₂"}</Label>
+                <Label htmlFor={`marginal-${i}`}>Shape of X{SUBSCRIPTS[i]}</Label>
                 <Select value={spec.marginals[i]} onValueChange={(v) => setMarginal(i, v)}>
                   <SelectTrigger id={`marginal-${i}`} className="mt-2 w-full">
                     <SelectValue />
@@ -101,8 +105,8 @@ const CopulaBuilder: React.FC<CopulaBuilderProps> = ({ spec, onChange, uniformCl
             <Slider
               id="copula-tau"
               value={[fixed ? 0 : tauDraft]}
-              min={fixed ? -0.9 : family.tauMin}
-              max={fixed ? 0.9 : family.tauMax}
+              min={fixed ? -0.9 : tauMin}
+              max={fixed ? 0.9 : tauMax}
               step={0.05}
               disabled={fixed}
               className="mt-4"
@@ -112,7 +116,8 @@ const CopulaBuilder: React.FC<CopulaBuilderProps> = ({ spec, onChange, uniformCl
             <p className="mt-3 text-sm text-muted-foreground">
               τ runs from −1 to 1. At 0 there&apos;s no link; near 1, a high X₁ almost always comes with a high X₂; below
               0, a high X₁ tends to come with a low X₂.
-              {family.tauMin === 0 && !fixed && ` ${family.label} only allows positive links.`}
+              {tauMin === 0 && !fixed && ` ${family.label} only allows positive links${d > 2 ? " in 3D" : ""}.`}
+              {tauMin < 0 && d > 2 && ` In 3D the link can't go below ${tauMin.toFixed(2)}: three variables can't all be opposite to each other.`}
             </p>
           </div>
         </div>

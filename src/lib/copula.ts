@@ -1,9 +1,11 @@
-// Copula-built 2D populations. A joint distribution splits into two independent choices
-// (Sklar's theorem): the shape of each coordinate on its own (its marginal) and how the
-// coordinates are linked (the copula). Draw percentiles (U₁, U₂) from the copula, then
+// Copula-built populations in d dimensions. A joint distribution splits into two independent
+// choices (Sklar's theorem): the shape of each coordinate on its own (its marginal) and how the
+// coordinates are linked (the copula). Draw percentiles (U₁, …, U_d) from the copula, then
 // turn each percentile into a value with that coordinate's quantile function.
+//
+// For d > 2 every copula here is exchangeable: all pairs of coordinates share the same link.
 
-import { randn, vecCov, type Vec, type Matrix, type ParentDistribution } from "@/lib/multivariate";
+import { randn, vecCov, cholesky, type Vec, type Matrix, type ParentDistribution } from "@/lib/multivariate";
 
 // Standard normal CDF, via the Numerical Recipes erfc (relative error < 1.2e-7, also in the tails)
 export function normalCdf(x: number): number {
@@ -58,6 +60,16 @@ function randGamma(shape: number): number {
     if (u < 1 - 0.0331 * x ** 4) return d * v;
     if (Math.log(u) < 0.5 * x * x + d * (1 - v + Math.log(v))) return d * v;
   }
+}
+
+// Logarithmic series variable, P(V = k) ∝ p^k / k with p = 1 − e^(−θ) (Kemp's LK algorithm).
+// Takes θ rather than p, since p rounds to exactly 1 for large θ.
+function randLogarithmic(theta: number): number {
+  const v = Math.random();
+  if (v >= -Math.expm1(-theta)) return 1;
+  const q = -Math.expm1(-theta * Math.random());
+  if (v < q * q) return Math.floor(1 + Math.log(v) / Math.log(q));
+  return v > q ? 1 : 2;
 }
 
 // Positive stable variable with Laplace transform exp(-t^α), 0 < α ≤ 1 (Kanter's representation)
@@ -145,13 +157,12 @@ export interface CopulaFamily {
   value: string;
   label: string;
   description: string;
-  // Allowed Kendall's τ; the slider is disabled when both are 0
-  tauMin: number;
-  tauMax: number;
+  // Allowed Kendall's τ in d dimensions; the slider is disabled when both ends are 0
+  tauRange: (d: number) => [number, number];
   // The family's own parameter for a given τ, for display
   parameter: (tau: number) => { symbol: string; value: number };
-  // One pair of percentiles (U₁, U₂)
-  sample: (tau: number) => Vec;
+  // One draw of percentiles (U₁, …, U_d)
+  sample: (tau: number, d: number) => Vec;
 }
 
 // Kendall's τ of a Frank copula with parameter θ: 1 − 4/θ + 4·D₁(θ)/θ, D₁ the Debye function
@@ -166,44 +177,61 @@ function frankTau(theta: number): number {
   return 1 - 4 / theta + (4 * debye) / theta;
 }
 
-// τ(θ) is increasing, so invert it by bisection
+// τ(θ) is increasing, so invert it by bisection. Cached: samplers call this once per draw.
+let frankCache = { tau: 0, theta: 0 };
 function frankTheta(tau: number): number {
   if (Math.abs(tau) < 1e-9) return 0;
+  if (frankCache.tau === tau) return frankCache.theta;
   let lo = -200, hi = 200;
   for (let i = 0; i < 80; i++) {
     const mid = (lo + hi) / 2;
     if (frankTau(mid) < tau) lo = mid;
     else hi = mid;
   }
-  return (lo + hi) / 2;
+  frankCache = { tau, theta: (lo + hi) / 2 };
+  return frankCache.theta;
 }
 
 const claytonTheta = (tau: number) => (2 * tau) / (1 - tau);
 const gumbelTheta = (tau: number) => 1 / (1 - tau);
 const gaussianRho = (tau: number) => Math.sin((Math.PI * tau) / 2);
 
+// Equal pairwise correlation ρ is only possible for ρ ≥ −1/(d − 1); the slider moves in steps of 0.05
+const TAU_STEP = 0.05;
+const gaussianTauMin = (d: number) =>
+  d <= 2 ? -0.9 : Math.ceil(((2 / Math.PI) * Math.asin(-1 / (d - 1))) / TAU_STEP + 1e-9) * TAU_STEP;
+
+// Cholesky factor of the d×d matrix with 1 on the diagonal and ρ elsewhere, cached for the last (ρ, d)
+let equicorrCache = { rho: NaN, d: 0, l: [] as Matrix };
+function equicorrCholesky(rho: number, d: number): Matrix {
+  if (equicorrCache.rho !== rho || equicorrCache.d !== d) {
+    const r = Array.from({ length: d }, (_, i) => Array.from({ length: d }, (_, j) => (i === j ? 1 : rho)));
+    equicorrCache = { rho, d, l: cholesky(r) };
+  }
+  return equicorrCache.l;
+}
+
+const uniforms = (d: number) => Array.from({ length: d }, Math.random);
+
 export const copulaFamilies: CopulaFamily[] = [
   {
     value: "independent",
     label: "Independent",
     description: "No link: knowing X₁ tells you nothing about X₂.",
-    tauMin: 0,
-    tauMax: 0,
+    tauRange: () => [0, 0],
     parameter: () => ({ symbol: "τ", value: 0 }),
-    sample: () => [Math.random(), Math.random()],
+    sample: (_tau, d) => uniforms(d),
   },
   {
     value: "gaussian",
     label: "Gaussian",
     description: "The link inside a bivariate normal. Symmetric, with no extra clustering in the corners.",
-    tauMin: -0.9,
-    tauMax: 0.9,
+    tauRange: (d) => [gaussianTauMin(d), 0.9],
     parameter: (tau) => ({ symbol: "ρ", value: gaussianRho(tau) }),
-    sample: (tau) => {
-      const rho = gaussianRho(tau);
-      const z1 = randn();
-      const z2 = rho * z1 + Math.sqrt(1 - rho * rho) * randn();
-      return [normalCdf(z1), normalCdf(z2)];
+    sample: (tau, d) => {
+      const l = equicorrCholesky(gaussianRho(tau), d);
+      const e = Array.from({ length: d }, randn);
+      return l.map((row) => normalCdf(row.reduce((sum, lik, k) => sum + lik * e[k], 0)));
     },
   },
   {
@@ -211,14 +239,13 @@ export const copulaFamilies: CopulaFamily[] = [
     value: "clayton",
     label: "Clayton",
     description: "Tightly linked at the low end, loose at the high end (things that crash together).",
-    tauMin: 0,
-    tauMax: 0.9,
+    tauRange: () => [0, 0.9],
     parameter: (tau) => ({ symbol: "θ", value: claytonTheta(tau) }),
-    sample: (tau) => {
+    sample: (tau, d) => {
       const theta = claytonTheta(tau);
-      if (theta < 1e-9) return [Math.random(), Math.random()];
+      if (theta < 1e-9) return uniforms(d);
       const v = randGamma(1 / theta);
-      return [0, 1].map(() => Math.pow(1 + randExp() / v, -1 / theta));
+      return Array.from({ length: d }, () => Math.pow(1 + randExp() / v, -1 / theta));
     },
   },
   {
@@ -226,28 +253,36 @@ export const copulaFamilies: CopulaFamily[] = [
     value: "gumbel",
     label: "Gumbel",
     description: "Tightly linked at the high end, loose at the low end (extremes that peak together).",
-    tauMin: 0,
-    tauMax: 0.9,
+    tauRange: () => [0, 0.9],
     parameter: (tau) => ({ symbol: "θ", value: gumbelTheta(tau) }),
-    sample: (tau) => {
+    sample: (tau, d) => {
       const alpha = 1 / gumbelTheta(tau);
       const s = randPositiveStable(alpha);
-      return [0, 1].map(() => Math.exp(-Math.pow(randExp() / s, alpha)));
+      return Array.from({ length: d }, () => Math.exp(-Math.pow(randExp() / s, alpha)));
     },
   },
   {
-    // Conditional inversion: U₁ uniform, then U₂ from the inverse of ∂C/∂u₁
+    // d = 2: conditional inversion (U₁ uniform, then U₂ from the inverse of ∂C/∂u₁), which allows θ < 0.
+    // d > 2: Marshall–Olkin with a logarithmic frailty, which needs θ > 0.
     value: "frank",
     label: "Frank",
-    description: "Symmetric like the Gaussian, but looser in the corners. Allows negative links.",
-    tauMin: -0.9,
-    tauMax: 0.9,
+    description: "Symmetric like the Gaussian, but looser in the corners. Allows negative links in 2D.",
+    tauRange: (d) => [d <= 2 ? -0.9 : 0, 0.9],
     parameter: (tau) => ({ symbol: "θ", value: frankTheta(tau) }),
-    sample: (tau) => {
+    sample: (tau, d) => {
       const theta = frankTheta(tau);
+      if (Math.abs(theta) < 1e-9) return uniforms(d);
+      if (d > 2) {
+        const v = randLogarithmic(theta);
+        // Generator ψ(t) = −log(1 − (1 − e^(−θ))·e^(−t)) / θ, with the argument written as a sum of
+        // two positive terms so it doesn't round to log(0) for large θ
+        return Array.from({ length: d }, () => {
+          const t = randExp() / v;
+          return Math.min(1, Math.max(0, -Math.log(-Math.expm1(-t) + Math.exp(-theta - t)) / theta));
+        });
+      }
       const u = Math.random();
       const w = Math.random();
-      if (Math.abs(theta) < 1e-9) return [u, w];
       // Written as a ratio of two positive terms; the log1p form rounds to log(0) for large θ
       const a = (1 - w) * Math.exp(-theta * u);
       const v = (Math.log(w + a) - Math.log(w * Math.exp(-theta) + a)) / theta;
@@ -257,7 +292,8 @@ export const copulaFamilies: CopulaFamily[] = [
 ];
 
 export interface CopulaSpec {
-  marginals: [string, string];
+  // One marginal per coordinate; its length is the dimension
+  marginals: string[];
   family: string;
   tau: number;
 }
@@ -278,45 +314,55 @@ export const findMarginal = (value: string) => marginals.find((m) => m.value ===
 export const findCopula = (value: string) => copulaFamilies.find((c) => c.value === value) ?? copulaFamilies[0];
 
 const fmtTau = (tau: number) => tau.toFixed(2);
+const SUBSCRIPTS = ["₁", "₂", "₃", "₄", "₅", "₆", "₇", "₈", "₉"];
+
+export function clampTau(family: CopulaFamily, d: number, tau: number): number {
+  const [lo, hi] = family.tauRange(d);
+  return Math.min(hi, Math.max(lo, tau));
+}
 
 export function buildCopulaPopulation(spec: CopulaSpec): CopulaPopulation {
   const ms = spec.marginals.map(findMarginal);
+  const d = ms.length;
   const family = findCopula(spec.family);
-  const tau = Math.min(family.tauMax, Math.max(family.tauMin, spec.tau));
+  const tau = clampTau(family, d, spec.tau);
 
-  const sampleUniforms = () => family.sample(tau);
+  const sampleUniforms = () => family.sample(tau, d);
   const toPoint = (u: Vec) => u.map((ui, i) => ms[i].quantile(Math.min(1 - U_EPS, Math.max(U_EPS, ui))));
   const sample = () => toPoint(sampleUniforms());
 
-  // Variances come straight from the marginals; only the covariance depends on the copula
-  const [v1, v2] = ms.map((m) => m.variance);
-  let cross: number;
-  let covEstimated = false;
-  if (!Number.isFinite(v1) || !Number.isFinite(v2)) cross = NaN;
-  else if (family.value === "independent" || tau === 0) cross = 0;
-  else if (family.value === "gaussian" && ms.every((m) => m.value === "normal")) cross = gaussianRho(tau);
-  else {
-    cross = vecCov(Array.from({ length: PILOT_SIZE }, sample))[0][1];
-    covEstimated = true;
-  }
-  const cov: Matrix = [
-    [v1, cross],
-    [cross, v2],
-  ];
+  // Variances come straight from the marginals; only the covariances depend on the copula.
+  // Pairs with an infinite variance get NaN; the rest use a formula when there is one.
+  const finite = ms.map((m) => Number.isFinite(m.variance));
+  const noLink = family.value === "independent" || tau === 0;
+  const gaussianNormals = family.value === "gaussian" && ms.every((m) => m.value === "normal");
+  const needsPilot = !noLink && !gaussianNormals && finite.filter(Boolean).length >= 2;
+  const pilotCov = needsPilot ? vecCov(Array.from({ length: PILOT_SIZE }, sample)) : null;
+  const cov: Matrix = ms.map((mi, i) =>
+    ms.map((_, j) => {
+      if (i === j) return mi.variance;
+      if (!finite[i] || !finite[j]) return NaN;
+      if (noLink) return 0;
+      if (gaussianNormals) return gaussianRho(tau);
+      return pilotCov![i][j];
+    })
+  );
+  const covEstimated = pilotCov !== null;
 
   const link =
     family.value === "independent"
       ? "with no link between them"
-      : `linked by a ${family.label} copula with Kendall's τ = ${fmtTau(tau)}`;
+      : `${d > 2 ? "every pair " : ""}linked by a ${family.label} copula with Kendall's τ = ${fmtTau(tau)}`;
+  const shapes = ms.map((m, i) => `X${SUBSCRIPTS[i]} is ${m.name}`);
 
   return {
     value: "copula",
     label: "Build your own (copula)",
-    description: `X₁ is ${ms[0].name} and X₂ is ${ms[1].name}, ${link}.`,
+    description: `${shapes.slice(0, -1).join(", ")} and ${shapes[d - 1]}, ${link}.`,
     sample,
     mean: ms.map((m) => m.mean),
     cov,
-    domain: [ms[0].domain, ms[1].domain],
+    domain: ms.map((m) => m.domain),
     meanPdf: ms.map((m) => m.meanPdf),
     sampleUniforms,
     toPoint,
