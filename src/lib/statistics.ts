@@ -62,9 +62,9 @@ export const calculateKurtosis = (data: number[]): number => {
   const sumQuartDiff = data.reduce((sum, val) => sum + Math.pow((val - mean) / sd, 4), 0);
   const n = data.length;
   
-  // Unbiased estimator of excess kurtosis
-  return ((n * (n + 1) * sumQuartDiff) / ((n - 1) * (n - 2) * (n - 3))) * 
-         ((n - 1) * (n - 1) / ((n - 2) * (n - 3))) - 3;
+  // Sample excess kurtosis G2 (the bias-adjusted estimator used by SAS, SPSS and Excel)
+  return (n * (n + 1) * sumQuartDiff) / ((n - 1) * (n - 2) * (n - 3)) -
+         (3 * (n - 1) * (n - 1)) / ((n - 2) * (n - 3));
 };
 
 // Calculate range

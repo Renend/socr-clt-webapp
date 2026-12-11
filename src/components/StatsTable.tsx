@@ -15,10 +15,17 @@ export const formatNumber = (v: number | null | undefined, digits = 4) =>
       ? (v > 0 ? "∞" : "−∞")
       : Number(v.toPrecision(digits)).toString();
 
-const StatsTable: React.FC<{ rows: StatsRow[] }> = ({ rows }) => (
+interface StatsTableProps {
+  rows: StatsRow[];
+  title?: string;
+  // Heading of the theory column
+  predictionHeader?: string;
+}
+
+const StatsTable: React.FC<StatsTableProps> = ({ rows, title = "CLT prediction vs. simulation", predictionHeader = "CLT prediction" }) => (
   <Card>
     <CardHeader className="pb-2">
-      <CardTitle className="text-lg">CLT prediction vs. simulation</CardTitle>
+      <CardTitle className="text-lg">{title}</CardTitle>
       <p className="text-sm text-muted-foreground">
         The observed values settle toward the prediction as more samples are drawn.
       </p>
@@ -28,7 +35,7 @@ const StatsTable: React.FC<{ rows: StatsRow[] }> = ({ rows }) => (
         <thead>
           <tr className="border-b text-left text-muted-foreground">
             <th className="py-2 font-medium">Quantity</th>
-            <th className="py-2 text-right font-medium">CLT prediction</th>
+            <th className="py-2 text-right font-medium">{predictionHeader}</th>
             <th className="py-2 text-right font-medium">Observed</th>
           </tr>
         </thead>

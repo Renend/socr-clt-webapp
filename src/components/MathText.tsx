@@ -33,7 +33,8 @@ const MathText: React.FC<{ text: React.ReactNode }> = ({ text }) => {
             {s.text}
           </span>
         ) : (
-          <React.Fragment key={i}>{s.text}</React.Fragment>
+          // A span, not a Fragment: the dev-only Lovable tagger adds a data-lov-id prop, which Fragments reject
+          <span key={i}>{s.text}</span>
         )
       )}
     </>

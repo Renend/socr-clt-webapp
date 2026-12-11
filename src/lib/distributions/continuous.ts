@@ -7,7 +7,7 @@ export const normal: Distribution = {
   category: "continuous",
   generate: (params) => {
     // Box-Muller transform implementation
-    const u1 = Math.random();
+    const u1 = 1 - Math.random(); // in (0, 1], so log(u1) is finite
     const u2 = Math.random();
     const z0 = Math.sqrt(-2.0 * Math.log(u1)) * Math.cos(2.0 * Math.PI * u2);
     return z0 * params.sd + params.mean;
@@ -37,7 +37,7 @@ export const exponential: Distribution = {
   name: "Exponential Distribution",
   category: "continuous",
   generate: (params) => {
-    return -Math.log(Math.random()) / params.lambda;
+    return -Math.log(1 - Math.random()) / params.lambda;
   },
   pdf: (x, params) => {
     const { lambda } = params;
@@ -135,41 +135,25 @@ export const gamma: Distribution = {
   category: "continuous",
   generate: (params) => {
     const { shape, scale } = params;
-    // For shape < 1, use Ahrens-Dieter rejection method
+    // Shape < 1: draw Gamma(shape + 1) and scale by U^(1/shape) (Marsaglia & Tsang, 2000)
     if (shape < 1) {
-      const d = shape + 1.0 - 1.0/3.0;
-      const c = 1.0 / Math.sqrt(9.0 * d);
-      let x, v, u;
-      do {
-        do {
-          x = normal.generate({ mean: 0, sd: 1 });
-          v = 1.0 + c * x;
-        } while (v <= 0);
-        
-        v = v * v * v;
-        u = Math.random();
-      } while (
-        u > 1.0 - 0.331 * x * x * x * x && 
-        Math.log(u) > 0.5 * x * x + d * (1.0 - v + Math.log(v))
-      );
-      
-      return scale * d * v;
+      const g = gamma.generate({ shape: shape + 1, scale });
+      return g * Math.pow(1 - Math.random(), 1 / shape);
     }
-    // For shape >= 1, use Marsaglia and Tsang method
-    else {
-      const d = shape - 1.0/3.0;
-      const c = 1.0 / Math.sqrt(9.0 * d);
+    // Shape >= 1: Marsaglia & Tsang squeeze method
+    const d = shape - 1.0 / 3.0;
+    const c = 1.0 / Math.sqrt(9.0 * d);
+    for (;;) {
       let x, v;
       do {
-        do {
-          x = normal.generate({ mean: 0, sd: 1 });
-          v = 1.0 + c * x;
-        } while (v <= 0);
-        
-        v = v * v * v;
-      } while (Math.random() > v / Math.exp(0.5 * x * x));
-      
-      return scale * d * v;
+        x = normal.generate({ mean: 0, sd: 1 });
+        v = 1.0 + c * x;
+      } while (v <= 0);
+      v = v * v * v;
+      const u = 1 - Math.random();
+      if (u < 1 - 0.0331 * x ** 4 || Math.log(u) < 0.5 * x * x + d * (1 - v + Math.log(v))) {
+        return scale * d * v;
+      }
     }
   },
   pdf: (x, params) => {
@@ -205,7 +189,7 @@ export const pareto: Distribution = {
   category: "continuous",
   generate: (params) => {
     const { scale, shape } = params;
-    return scale / Math.pow(Math.random(), 1 / shape);
+    return scale / Math.pow(1 - Math.random(), 1 / shape);
   },
   pdf: (x, params) => {
     const { scale, shape } = params;
